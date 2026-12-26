@@ -4,6 +4,7 @@ import datetime as dt
 import logging
 import os
 import random
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -40,6 +41,7 @@ PLAN = [
     ("cat_infos", "Infos", [
         ("annonces", "annonces", "lecture"),
         ("giveaways", "giveaways", "lecture"),
+        ("boosts", "boosts", "lecture"),
         ("support", "support", "lecture"),
     ]),
     ("cat_chat", "Discussion", [
@@ -74,6 +76,17 @@ PLAN = [
         ("journal", "journal", "suivi"),
     ]),
 ]
+SUJETS = {  # description affichée en haut du salon, si elle est vide
+    "general": "On parle de tout. Sois sympa, et passe en vocal quand tu veux.",
+    "presentation": "Ton prénom ou pseudo, ce que tu aimes, à quoi tu joues. Pas d'infos personnelles.",
+    "memes": "Tes memes, sans contenu choquant.",
+    "commandes": "Tape /niveau, /top, /inviter ou /mon-role ici.",
+    "anime": "Anime et manga. Cache les spoilers entre deux doubles barres : ||comme ça||.",
+    "jeux": "Trouve avec qui jouer : dis le jeu, la plateforme et l'heure.",
+    "films": "Films et séries. Cache les spoilers entre deux doubles barres : ||comme ça||.",
+    "sons": "Partage ce que tu écoutes, ou ce que tu crées.",
+}
+LENTEUR = {"memes": 5, "sons": 10, "presentation": 30}  # secondes entre deux messages, contre le spam
 PRIVEES = ("cat_staff", "cat_modo")  # catégories visibles seulement par l'équipe
 EQUIPE = ("role_admin", "role_modo", "role_staff")
 
@@ -161,6 +174,12 @@ QUESTIONS = [
     "Si le serveur avait un animal mascotte, ce serait quoi ?",
 ]
 
+PALIERS_MEMBRES = (10, 25, 50, 75, 100, 150, 200, 300, 500)  # fêtés une seule fois
+OBJECTIF = 100
+# pas de récompense pour les invitations : les règles de Discord l'interdisent
+BOOSTS = (2, 7, 14)  # boosts nécessaires pour les niveaux 1, 2 et 3 du serveur
+NOMS_RESERVES = re.compile(r"admin|mod[oeé]|staff|fondat|owner|anim|bot|discord|everyone|here", re.I)
+
 FONDATEURS = 50  # les premiers membres reçoivent le rôle « Premiers arrivés »
 
 PERMISSIONS = discord.Permissions(
@@ -168,14 +187,25 @@ PERMISSIONS = discord.Permissions(
     send_messages=True, manage_messages=True, embed_links=True, read_message_history=True,
     mention_everyone=True, create_expressions=True, attach_files=True, create_private_threads=True, send_messages_in_threads=True,
     manage_threads=True, connect=True, speak=True, move_members=True, mute_members=True,
-    kick_members=True, ban_members=True, moderate_members=True,
+    kick_members=True, ban_members=True, moderate_members=True, create_instant_invite=True, view_audit_log=True,
+    manage_events=True, create_events=True, manage_nicknames=True, priority_speaker=True, add_reactions=True,
 )
 PERMS_ADMIN = discord.Permissions(PERMISSIONS.value & ~discord.Permissions(
     mention_everyone=True, create_expressions=True).value)
-PERMS_ANIM = discord.Permissions(move_members=True, mute_members=True)
+PERMS_ANIM = discord.Permissions(
+    move_members=True, mute_members=True, priority_speaker=True, manage_events=True, create_events=True)
 PERMS_STAFF = discord.Permissions(
     kick_members=True, moderate_members=True, manage_messages=True,
-    manage_threads=True, move_members=True, mute_members=True,
+    manage_threads=True, move_members=True, mute_members=True, manage_nicknames=True, view_audit_log=True,
+)
+# tout ce qu'un membre ordinaire a le droit de faire ; le reste est retiré à @everyone
+PERMS_MEMBRE = discord.Permissions(
+    view_channel=True, create_instant_invite=True, change_nickname=True, send_messages=True,
+    send_messages_in_threads=True, create_public_threads=True, embed_links=True, attach_files=True,
+    add_reactions=True, use_external_emojis=True, use_external_stickers=True, read_message_history=True,
+    use_application_commands=True, send_voice_messages=True, send_polls=True, connect=True, speak=True,
+    stream=True, use_voice_activation=True, use_soundboard=True, use_embedded_activities=True,
+    request_to_speak=True,
 )
 
 # hiérarchie, du plus haut au plus bas : (clé, nom, couleur, permissions, affiché à part)
@@ -189,6 +219,7 @@ GRADES = [
     ("role_fondateur", "Premiers arrivés", 0, discord.Permissions.none(), False),
 ]
 VERSION_DESIGN = 5
+VERSION_SERVEUR = 1  # à augmenter si les permissions, les sujets ou le panneau des boosts changent
 VERSION_MODO = 1  # à augmenter si les droits ou l'aide du staff changent
 NOM_SERVEUR = "Le Lounge"
 
@@ -209,6 +240,9 @@ class Base:
             " modo INT, genre TEXT, raison TEXT, quand INT, minutes INT, annulee INT DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS signalements(message INT PRIMARY KEY, guild INT, salon INT, cible INT,"
             " auteur INT, signaleur INT, motif TEXT, extrait TEXT, traite INT DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS liens(code TEXT PRIMARY KEY, guild INT, membre INT, source TEXT);"
+            "CREATE TABLE IF NOT EXISTS arrivees(guild INT, membre INT, parrain INT, source TEXT, quand INT,"
+            " parti INT DEFAULT 0, PRIMARY KEY(guild, membre));"
         )
 
     def id(self, guild, cle):
@@ -322,6 +356,41 @@ class Base:
 
     def rendre_signalement(self, message):
         self.c.execute("UPDATE signalements SET traite=0 WHERE message=?", (message,))
+
+    # rôles personnels des boosters
+    def roles_perso(self, guild):
+        return dict(self.c.execute("SELECT cle, id FROM ids WHERE guild=? AND cle LIKE 'perso\\_%' ESCAPE '\\'",
+                                   (guild,)).fetchall())
+
+    def oublier(self, guild, cle):
+        self.c.execute("DELETE FROM ids WHERE guild=? AND cle=?", (guild, cle))
+
+    # invitations : un lien appartient à un membre (parrain) ou à une source de pub
+    def ajouter_lien(self, code, guild, membre=None, source=None):
+        self.c.execute("REPLACE INTO liens VALUES(?,?,?,?)", (code, guild, membre, source))
+
+    def lien(self, code):
+        return self.c.execute("SELECT membre, source FROM liens WHERE code=?", (code,)).fetchone()
+
+    def code_de(self, guild, membre=None, source=None):
+        r = self.c.execute("SELECT code FROM liens WHERE guild=? AND membre IS ? AND source IS ?",
+                           (guild, membre, source)).fetchone()
+        return r[0] if r else None
+
+    def noter_arrivee(self, guild, membre, parrain, source):
+        """La première arrivée compte ; un retour ne change ni le parrain ni la source."""
+        self.c.execute("INSERT INTO arrivees VALUES(?,?,?,?,?,0) ON CONFLICT(guild, membre) DO UPDATE SET parti=0",
+                       (guild, membre, parrain, source, int(time.time())))
+
+    def noter_depart(self, guild, membre):
+        self.c.execute("UPDATE arrivees SET parti=1 WHERE guild=? AND membre=?", (guild, membre))
+
+    def sources(self, guild):
+        """(source, arrivés, encore là), les plus utiles d'abord."""
+        return self.c.execute(
+            "SELECT COALESCE(source, CASE WHEN parrain IS NULL THEN 'origine inconnue' ELSE 'invités par un membre' END) s,"
+            " COUNT(*), SUM(1-parti) reste FROM arrivees WHERE guild=? GROUP BY s ORDER BY reste DESC LIMIT 20",
+            (guild,)).fetchall()
 
 
 def niveau_pour(minutes):
@@ -806,6 +875,8 @@ class NuitBlanche(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.tree.error(erreur_commande)
         self.pret = False
+        self.usages = {}  # serveur -> {code d'invitation: nombre d'utilisations}
+        self.verrou_invitations = asyncio.Lock()
 
     # --- raccourcis
     def salon(self, guild, cle):
@@ -845,6 +916,10 @@ class NuitBlanche(discord.Client):
                                       scopes=("bot", "applications.commands")))
         print("\nSur ton serveur, tape /installer\n")
 
+    async def on_invite_create(self, invitation):
+        if invitation.guild:
+            self.usages.setdefault(invitation.guild.id, {})[invitation.code] = invitation.uses or 0
+
     async def on_guild_join(self, guild):
         await self.brancher(guild)
 
@@ -854,14 +929,16 @@ class NuitBlanche(discord.Client):
             await self.tree.sync(guild=guild)
         except Exception as e:  # le reste du bot doit démarrer quand même
             log.warning("commandes non mises à jour sur %s : %s", guild, e)
+        await self.lire_invitations(guild)
 
     # --- installation (relançable : recrée ce qui manque, remet les noms du plan)
     async def garantir_role(self, guild, existants, cle, nom, couleur, perms=None, separe=False):
         """Crée le rôle, ou remet son nom (et son style si le design a changé) ; renvoie le rôle."""
         role = existants.get(self.base.id(guild.id, cle))
         if role is None:
+            permises = (perms.value if perms else 0) & guild.me.guild_permissions.value
             role = await guild.create_role(name=nom, color=couleur, hoist=separe,
-                                           permissions=perms or discord.Permissions.none())
+                                           permissions=discord.Permissions(permises))
             self.base.noter(guild.id, cle, role.id)
             return role
         modifs = {"name": nom} if role.name != nom else {}
@@ -870,6 +947,11 @@ class NuitBlanche(discord.Client):
                 modifs["color"] = couleur
             if role.hoist != separe:
                 modifs["hoist"] = separe
+        if perms and self.base.id(guild.id, "serveur") != VERSION_SERVEUR:
+            # on ajoute sans rien retirer, et seulement ce que le bot a lui-même le droit de donner
+            voulues = role.permissions.value | (perms.value & guild.me.guild_permissions.value)
+            if voulues != role.permissions.value:
+                modifs["permissions"] = discord.Permissions(voulues)
         if modifs:
             await role.edit(**modifs)
         return role
@@ -879,8 +961,12 @@ class NuitBlanche(discord.Client):
         ordre = []
         for cle, nom, couleur, perms, separe in GRADES:
             ordre.append(await self.garantir_role(guild, existants, cle, nom, couleur, perms, separe))
+        # rôles des boosters : au-dessus des couleurs, sous l'équipe
+        ordre += [existants[i] for i in self.base.roles_perso(guild.id).values() if i in existants]
         for k, _, nom, couleur in CHOIX["couleur"][3]:
             ordre.append(await self.garantir_role(guild, existants, f"choix_couleur_{k}", nom, couleur))
+        if guild.premium_subscriber_role:  # Discord le crée au premier boost
+            ordre.append(await self.habiller_role_boost(guild))
         for i in reversed(range(len(NIVEAUX))):
             nom, _, couleur = NIVEAUX[i]
             ordre.append(await self.garantir_role(guild, existants, f"niveau_{i}", nom, couleur))
@@ -911,6 +997,15 @@ class NuitBlanche(discord.Client):
                             ", ".join(f"{r.name} {r.position}>{place}" for r, place in deplaces.items()))
                 return ["je n'ai pas pu ranger l'ordre des rôles, le reste est installé."], ordre
         return [], ordre
+
+    async def habiller_role_boost(self, guild):
+        role = guild.premium_subscriber_role
+        if role.name != "Booster" or not role.hoist:
+            try:
+                await role.edit(name="Booster", color=0xFF8FDB, hoist=True)
+            except discord.HTTPException as e:
+                log.warning("rôle booster : %s", e)
+        return role
 
     async def installer_emojis(self, guild):
         presents = {e.name for e in guild.emojis}
@@ -959,6 +1054,7 @@ class NuitBlanche(discord.Client):
         # les suivis : l'équipe lit, mais ne peut ni écrire ni effacer de traces
         lire = discord.PermissionOverwrite(view_channel=True, send_messages=False, manage_messages=False)
         suivi = {**prive, **dict.fromkeys(equipe, lire)}
+        maj_serveur = self.base.id(guild.id, "serveur") != VERSION_SERVEUR
         maj_modo = self.base.id(guild.id, "modo") != VERSION_MODO
         lecture = {tous: discord.PermissionOverwrite(send_messages=False, create_public_threads=False,
                                                      create_private_threads=False,
@@ -999,6 +1095,14 @@ class NuitBlanche(discord.Client):
                         modifs["overwrites"] = {**s.overwrites, **droits}
                     if modifs:
                         await s.edit(**modifs)
+                if maj_serveur and genre == "texte" and cle_cat not in PRIVEES:
+                    modifs = {}
+                    if cle in SUJETS and not s.topic:
+                        modifs["topic"] = SUJETS[cle]
+                    if cle in LENTEUR and not s.slowmode_delay:
+                        modifs["slowmode_delay"] = LENTEUR[cle]
+                    if modifs:
+                        await s.edit(**modifs)
                 salons[cle] = s
                 places.append({"id": s.id, "position": rang})
         try:
@@ -1006,7 +1110,12 @@ class NuitBlanche(discord.Client):
         except discord.HTTPException as e:
             log.warning("ordre des salons : %s", e)
             notes.append("je n'ai pas pu ranger l'ordre des salons.")
-        await guild.edit(afk_channel=salons["afk"], afk_timeout=900)
+        await guild.edit(
+            afk_channel=salons["afk"], afk_timeout=900, system_channel=salons["general"],
+            # le bot accueille et remercie déjà : on coupe les messages automatiques de Discord
+            system_channel_flags=discord.SystemChannelFlags(
+                join_notifications=False, premium_subscriptions=False, guild_reminder_notifications=False,
+                join_notification_replies=False))
 
         try:
             await self.installer_emojis(guild)
@@ -1025,6 +1134,7 @@ class NuitBlanche(discord.Client):
             aide = await salons["modo_commandes"].send(**carte(*AIDE_MODO))
             self.base.noter(guild.id, "aide_modo", aide.id)
             self.base.noter(guild.id, "modo", VERSION_MODO)
+        notes += await self.installer_serveur(guild, salons, maj_serveur)
         try:
             await self.installer_automod(guild)
         except discord.HTTPException as e:
@@ -1062,6 +1172,221 @@ class NuitBlanche(discord.Client):
         await salons["support"].send(**carte([
             "Un problème, une question, un membre qui dérange ?\nSeuls toi et le staff voyez le ticket.",
             ui.ActionRow(OuvrirTicket())], image="support"))
+
+    # --- configuration générale : permissions, boosts, accueil Discord
+    async def installer_serveur(self, guild, salons, maj):
+        notes = []
+        manque = [nom for nom, ok in PERMISSIONS if ok and not getattr(guild.me.guild_permissions, nom)]
+        if maj:
+            tous, moi = guild.default_role, guild.me.guild_permissions.value
+            voulues = (tous.permissions.value | moi) & PERMS_MEMBRE.value
+            if voulues != tous.permissions.value:
+                try:
+                    await tous.edit(permissions=discord.Permissions(voulues))
+                except discord.HTTPException as e:
+                    log.warning("permissions de base : %s", e)
+                    notes.append("je n'ai pas pu régler les permissions de @everyone.")
+            ancien = self.base.id(guild.id, "panneau_boosts")
+            if ancien:
+                await self.supprimer_message(salons["boosts"].id, ancien)
+            panneau = await salons["boosts"].send(**self.panneau_boosts(guild, salons["commandes"]))
+            self.base.noter(guild.id, "panneau_boosts", panneau.id)
+            if not manque:  # sinon on recommence au prochain /installer, avec les nouvelles permissions
+                self.base.noter(guild.id, "serveur", VERSION_SERVEUR)
+        await self.appliquer_boosts(guild)
+
+        if "COMMUNITY" in guild.features:
+            try:
+                await self.installer_accueil(guild, salons)
+            except (discord.HTTPException, ValueError) as e:
+                log.warning("accueil Discord : %s", e)
+                notes.append("je n'ai pas pu régler l'accueil des nouveaux (Paramètres du serveur > Accueil).")
+        else:
+            notes.append("active la Communauté (Paramètres du serveur > Activer la Communauté, règles : "
+                         f"{salons['regles'].mention}, mises à jour : {salons['staff_chat'].mention}), "
+                         "puis relance /installer.")
+        if manque:
+            log.warning("permissions absentes : %s", ", ".join(manque))
+            lien = discord.utils.oauth_url(self.user.id, permissions=PERMISSIONS, guild=guild,
+                                           scopes=("bot", "applications.commands"))
+            notes.append(f"il me manque des permissions : [clique ici](<{lien}>), valide, puis relance /installer.")
+        url = await self.lien_invitation(guild, source="lien général")
+        if url:
+            notes.append(f"ton lien d'invitation permanent : {url}")
+        return notes
+
+    def panneau_boosts(self, guild, commandes):
+        nombre = guild.premium_subscription_count or 0
+        suivant = next(((i, b) for i, b in enumerate(BOOSTS, 1) if nombre < b), None)
+        etat = (f"{jauge(nombre, suivant[1])}\n**{nombre}** boost{'s' if nombre > 1 else ''} sur {suivant[1]} "
+                f"pour le niveau {suivant[0]}." if suivant else f"**{nombre}** boosts, niveau maximum atteint. Merci !")
+        return carte(
+            "Booster aide tout le serveur : meilleur son en vocal, plus d'emojis, et une bannière aux niveaux suivants.",
+            "### Ce que tu reçois\n"
+            f"Un rôle à ton nom, avec la couleur que tu veux : tape `/mon-role` dans {commandes.mention}\n"
+            "Ta place à part dans la liste des membres\nUn merci public dans le salon général",
+            etat, image="boosts", accent=0xFF8FDB)
+
+    async def appliquer_boosts(self, guild):
+        """Utilise ce que le niveau de boost débloque."""
+        debit = int(min(guild.bitrate_limit, 384000))
+        for _, _, contenu in PLAN:
+            for cle, _, genre in contenu:
+                salon = self.salon(guild, cle) if genre == "vocal" else None
+                if salon and salon.bitrate != debit:
+                    try:
+                        await salon.edit(bitrate=debit)
+                    except discord.HTTPException as e:
+                        log.warning("qualité audio : %s", e)
+        fond, modifs = DOSSIER / "images" / "serveur.png", {}
+        if fond.exists():
+            if "BANNER" in guild.features and guild.banner is None:
+                modifs["banner"] = fond.read_bytes()
+            if "INVITE_SPLASH" in guild.features and guild.splash is None:
+                modifs["splash"] = fond.read_bytes()
+        if modifs:
+            try:
+                await guild.edit(**modifs)
+            except discord.HTTPException as e:
+                log.warning("bannière du serveur : %s", e)
+
+    async def installer_accueil(self, guild, salons):
+        """Questions posées par Discord à l'arrivée ; un accueil déjà réglé n'est pas remplacé."""
+        actuel = await guild.onboarding()
+        if actuel.enabled or actuel.prompts:
+            return
+        questions = []
+        for cle, titre in (("jeu", "À quoi tu joues ?"), ("passion", "Qu'est-ce qui te passionne ?"),
+                           ("notif", "De quoi veux-tu être prévenu ?")):
+            options = []
+            for k, emoji, nom, _ in CHOIX[cle][3]:
+                role = self.role(guild, f"choix_{cle}_{k}")
+                if role:
+                    options.append(discord.OnboardingPromptOption(title=nom, emoji=emoji, roles=[role]))
+            questions.append(discord.OnboardingPrompt(
+                type=discord.OnboardingPromptType.multiple_choice, title=titre, options=options,
+                single_select=False, required=False, in_onboarding=True))
+        visibles = [salons[cle] for cat, _, contenu in PLAN if cat not in PRIVEES
+                    for cle, _, genre in contenu if genre != "vocal"]
+        await guild.edit_onboarding(prompts=questions, default_channels=visibles, enabled=True,
+                                    mode=discord.OnboardingMode.default)
+
+    async def on_guild_update(self, avant, apres):
+        if apres.premium_tier > avant.premium_tier:
+            await self.appliquer_boosts(apres)
+
+    async def on_member_update(self, avant, apres):
+        if avant.premium_since is None and apres.premium_since:
+            await self.remercier_boost(apres)
+        elif avant.premium_since and apres.premium_since is None:
+            await self.retirer_role_perso(apres.guild, apres.id)
+
+    async def remercier_boost(self, membre):
+        guild = membre.guild
+        if guild.premium_subscriber_role:
+            await self.habiller_role_boost(guild)
+        commandes, salon = self.salon(guild, "commandes"), self.salon(guild, "general")
+        if salon:
+            await salon.send(**carte(ui.Section(
+                f"## Merci {membre.mention} !\nTon boost fait grandir le serveur.\nChoisis ton rôle et ta couleur avec "
+                f"`/mon-role`{f' dans {commandes.mention}' if commandes else ''}.",
+                accessory=ui.Thumbnail(membre.display_avatar.url)), ping=membre, accent=0xFF8FDB))
+        boosts, panneau = self.salon(guild, "boosts"), self.base.id(guild.id, "panneau_boosts")
+        if boosts and panneau and commandes:
+            options = self.panneau_boosts(guild, commandes)
+            fichier = options.pop("file", None)
+            try:
+                await boosts.get_partial_message(panneau).edit(
+                    **options, **({"attachments": [fichier]} if fichier else {}))
+            except discord.HTTPException as e:
+                log.warning("panneau des boosts : %s", e)
+
+    async def retirer_role_perso(self, guild, membre_id):
+        cle = f"perso_{membre_id}"
+        role = self.role(guild, cle)
+        self.base.oublier(guild.id, cle)
+        if role:
+            try:
+                await role.delete(reason="fin du boost")
+            except discord.HTTPException as e:
+                log.warning("rôle personnel : %s", e)
+
+    async def regler_role_perso(self, membre, nom, couleur):
+        """Crée ou modifie le rôle personnel d'un booster, juste au-dessus des couleurs."""
+        guild, cle = membre.guild, f"perso_{membre.id}"
+        role = self.role(guild, cle)
+        if role:
+            await role.edit(name=nom, color=couleur)
+        else:
+            role = await guild.create_role(name=nom, color=couleur, permissions=discord.Permissions.none())
+            self.base.noter(guild.id, cle, role.id)
+            repere = self.role(guild, f"choix_couleur_{CHOIX['couleur'][3][0][0]}")
+            if repere:
+                try:
+                    await role.edit(position=repere.position + 1)
+                except discord.HTTPException as e:
+                    log.warning("place du rôle personnel : %s", e)
+        if role not in membre.roles:
+            await membre.add_roles(role)
+        return role
+
+    # --- invitations suivies
+    async def lire_invitations(self, guild):
+        """Mémorise les compteurs d'invitations et renvoie les liens dont le compteur a augmenté."""
+        try:
+            invitations = await guild.invites()
+        except Exception as e:  # sans cette liste, l'accueil doit marcher quand même
+            log.warning("invitations illisibles : %s", e)
+            return []
+        avant = self.usages.get(guild.id)
+        self.usages[guild.id] = {i.code: i.uses or 0 for i in invitations}
+        return [] if avant is None else [i for i in invitations if (i.uses or 0) > avant.get(i.code, 0)]
+
+    async def origine(self, membre):
+        """(parrain, source) du nouveau membre ; (None, None) dans le doute."""
+        async with self.verrou_invitations:
+            utilisees = await self.lire_invitations(membre.guild)
+        if len(utilisees) != 1:
+            return None, None
+        lien = self.base.lien(utilisees[0].code)
+        if lien:
+            parrain, source = lien
+        else:
+            inviteur = utilisees[0].inviter
+            parrain, source = (inviteur.id if inviteur and not inviteur.bot else None), None
+        return (None if parrain == membre.id else parrain), source
+
+    async def lien_invitation(self, guild, membre=None, source=None):
+        """Lien permanent d'un membre ou d'une source de pub, créé une seule fois."""
+        code = self.base.code_de(guild.id, membre, source)
+        if code and code in self.usages.get(guild.id, {}):
+            return f"https://discord.gg/{code}"
+        salon = self.salon(guild, "bienvenue")
+        if salon is None:
+            return None
+        try:
+            invitation = await salon.create_invite(max_age=0, max_uses=0, unique=True,
+                                                   reason=f"lien de {membre or source}")
+        except discord.HTTPException as e:
+            log.warning("invitation : %s", e)
+            return None
+        self.usages.setdefault(guild.id, {})[invitation.code] = 0
+        self.base.ajouter_lien(invitation.code, guild.id, membre, source)
+        return f"https://discord.gg/{invitation.code}"
+
+    async def suivre_arrivee(self, membre, nombre):
+        """Note l'origine du membre et fête les paliers."""
+        guild = membre.guild
+        parrain, source = await self.origine(membre)
+        self.base.noter_arrivee(guild.id, membre.id, parrain, source)
+        if nombre in PALIERS_MEMBRES and not self.base.id(guild.id, f"palier_{nombre}"):
+            self.base.noter(guild.id, f"palier_{nombre}", 1)
+            annonces = self.salon(guild, "annonces")
+            if annonces:
+                suite = (f"{jauge(nombre, OBJECTIF)}\nProchain objectif : {OBJECTIF}. Tape `/inviter` pour amener un ami."
+                         if nombre < OBJECTIF else "Merci à tous ceux qui font vivre ce salon.")
+                await annonces.send(**carte(f"## On est {nombre} !\n{suite}", image="lounge"))
+        return parrain, source
 
     async def installer_automod(self, guild):
         existantes = {r.name for r in await guild.fetch_automod_rules()}
@@ -1110,15 +1435,23 @@ class NuitBlanche(discord.Client):
         if general:
             await general.send(f"{self.emoji(guild, 'content')} {membre.mention} vient d'arriver, "
                                "faites-lui une place ! Plutôt anime ou jeux ?")
-        await self.noter_journal(guild, f"📥 {membre} est arrivé ({n} membres)")
+        origine = ""
+        try:
+            parrain, source = await self.suivre_arrivee(membre, n)
+            origine = f", invité par <@{parrain}>" if parrain else f", via {source}" if source else ""
+        except discord.HTTPException as e:
+            log.warning("suivi de l'arrivée : %s", e)
+        await self.noter_journal(guild, f"📥 {membre} est arrivé{origine} ({n} membres)")
 
     async def on_member_remove(self, membre):
+        self.base.noter_depart(membre.guild.id, membre.id)
+        await self.retirer_role_perso(membre.guild, membre.id)
         await self.noter_journal(membre.guild, f"📤 {membre} est parti")
 
     async def noter_journal(self, guild, texte):
         salon = self.salon(guild, "journal")
         if salon:
-            await salon.send(texte)
+            await salon.send(texte, allowed_mentions=discord.AllowedMentions.none())
 
     # --- modération
     async def noter_salon(self, guild, cle, *blocs, accent=AMBRE):
@@ -1218,6 +1551,25 @@ class NuitBlanche(discord.Client):
             except Refus as e:
                 resume += f"\nSourdine automatique impossible : {e}"
         return resume
+
+    async def on_audit_log_entry_create(self, entree):
+        """Note aussi les sanctions faites à la main dans Discord (il faut « Voir les logs du serveur »)."""
+        if entree.user_id is None or entree.user_id == self.user.id or entree.target is None:
+            return
+        A, minutes, fin = discord.AuditLogAction, None, None
+        genre = {A.ban: "bannissement", A.unban: "debannissement", A.kick: "expulsion"}.get(entree.action)
+        if entree.action == A.member_update and hasattr(entree.changes.after, "timed_out_until"):
+            fin = entree.changes.after.timed_out_until
+            genre = "sourdine" if fin else "fin_sourdine"
+            minutes = max(1, round((fin - entree.created_at).total_seconds() / 60)) if fin else None
+        if genre is None:
+            return
+        guild, cible, raison = entree.guild, entree.target.id, entree.reason or "aucune raison donnée"
+        numero = self.base.ajouter_sanction(guild.id, cible, entree.user_id, genre, raison, minutes)
+        nom, _, couleur = SANCTIONS[genre]
+        await self.noter_salon(
+            guild, "sanctions", f"### {nom} n° {numero}{f' ({en_clair(minutes)})' if minutes else ''}\n<@{cible}>  `{cible}`",
+            f"**Raison** : {raison[:400]}\n-# Par <@{entree.user_id}>, à la main dans Discord", accent=couleur)
 
     def a_suivre(self, message):
         """Messages des membres, hors salons du staff."""
@@ -1481,6 +1833,62 @@ def ajouter_commandes(bot):
     async def top(inter: discord.Interaction):
         lignes = [f"{i}. <@{id_}>  **{duree(m)}**" for i, (id_, m) in enumerate(bot.base.top(inter.guild_id), 1)]
         await inter.response.send_message(**carte("## Le top vocal", "\n".join(lignes) or "Personne pour l'instant."))
+
+
+    @bot.tree.command(name="inviter", description="Ton lien personnel pour inviter des amis")
+    @app_commands.guild_only()
+    async def inviter(inter: discord.Interaction):
+        await inter.response.defer(ephemeral=True, thinking=True)
+        guild = inter.guild
+        url = await bot.lien_invitation(guild, membre=inter.user.id)
+        if url is None:
+            raise Refus("Je n'arrive pas à créer ton lien, préviens le staff.")
+        humains = sum(not m.bot for m in guild.members)
+        blocs = [f"## Ton lien d'invitation\n{url}",
+                 "Envoie-le à des gens que tu connais, pas en pub sur d'autres serveurs."]
+        if humains < OBJECTIF:
+            blocs.append(f"{jauge(humains, OBJECTIF)}\n{humains} sur {OBJECTIF} membres.")
+        await inter.followup.send(**carte(*blocs), ephemeral=True)
+
+    @bot.tree.command(name="mon-role", description="Boosters : ton rôle personnel, avec ta couleur")
+    @app_commands.describe(nom="le nom du rôle", couleur="un code couleur, par exemple #FF8FDB")
+    @app_commands.guild_only()
+    async def mon_role(inter: discord.Interaction, nom: app_commands.Range[str, 2, 30], couleur: str):
+        if inter.user.premium_since is None:
+            raise Refus("Cette commande est réservée aux boosters du serveur.")
+        if NOMS_RESERVES.search(nom) or "@" in nom:
+            raise Refus("Ce nom ressemble à un rôle officiel, choisis-en un autre.")
+        code = re.fullmatch(r"#?([0-9a-fA-F]{6})", couleur.strip())
+        if code is None:
+            raise Refus("Écris la couleur comme ceci : #FF8FDB. Cherche « color picker » sur Google pour trouver la tienne.")
+        await inter.response.defer(ephemeral=True, thinking=True)
+        # 0 veut dire « sans couleur » pour Discord : on prend le noir le plus proche
+        role = await bot.regler_role_perso(inter.user, nom.strip(), int(code[1], 16) or 1)
+        await inter.followup.send(f"C'est fait : {role.mention}", ephemeral=True)
+
+    @bot.tree.command(name="lien-pub", description="Un lien d'invitation par site, pour savoir d'où viennent les membres")
+    @app_commands.describe(source="où tu vas le mettre : disboard, tiktok, topgg…")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.guild_only()
+    async def lien_pub(inter: discord.Interaction, source: app_commands.Range[str, 2, 30]):
+        await inter.response.defer(ephemeral=True, thinking=True)
+        nom = source.strip().lower()
+        url = await bot.lien_invitation(inter.guild, source=nom)
+        if url is None:
+            raise Refus("Je n'arrive pas à créer le lien : relance /installer.")
+        await inter.followup.send(f"Lien pour **{discord.utils.escape_markdown(nom)}** : {url}", ephemeral=True)
+
+    @bot.tree.command(name="arrivees", description="D'où viennent les membres, et combien sont restés")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.guild_only()
+    async def arrivees(inter: discord.Interaction):
+        lignes = [f"**{discord.utils.escape_markdown(s)}** : {n} arrivé{'s' if n > 1 else ''}, {reste} encore là"
+                  for s, n, reste in bot.base.sources(inter.guild_id)]
+        await inter.response.send_message(**carte(
+            "## D'où viennent les membres", "\n".join(lignes) or "Aucune arrivée depuis la mise en place du suivi."),
+            ephemeral=True)
 
 
 def main():

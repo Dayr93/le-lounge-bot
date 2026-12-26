@@ -34,3 +34,8 @@ MODÉRATION
    - Les commandes /modo ne marchent que dans le salon commandes-modo.
    - Un membre signale un message : clic droit (ou appui long) > Applications > Signaler au staff.
    - « Message Content Intent » sert aussi au suivi des messages supprimés et modifiés.
+
+FAIRE CONNAÎTRE LE SERVEUR
+   - /inviter : lien personnel de chaque membre. Aucune récompense : Discord l'interdit.
+   - /lien-pub : un lien par site (disboard, tiktok…), réservé aux admins.
+   - /arrivees : d'où viennent les membres et combien sont restés.
