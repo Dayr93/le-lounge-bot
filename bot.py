@@ -29,7 +29,7 @@ NIVEAUX = [
     ("Légende", 150, 0xFF8A5B),
 ]
 
-# (clé, catégorie, [(clé, nom, type)]) ; types : lecture, texte, vocal
+# (clé, catégorie, [(clé, nom, type)]) ; types : lecture, texte, vocal, suivi (seul le bot y écrit)
 PLAN = [
     ("cat_accueil", "Accueil", [
         ("bienvenue", "bienvenue", "lecture"),
@@ -64,10 +64,18 @@ PLAN = [
     ]),
     ("cat_staff", "Staff", [
         ("staff_chat", "staff", "texte"),
-        ("alertes", "alertes", "texte"),
-        ("journal", "journal", "texte"),
+    ]),
+    ("cat_modo", "Modération", [
+        ("modo_commandes", "commandes-modo", "texte"),
+        ("signalements", "signalements", "suivi"),
+        ("sanctions", "sanctions", "suivi"),
+        ("alertes", "alertes", "suivi"),
+        ("messages", "messages", "suivi"),
+        ("journal", "journal", "suivi"),
     ]),
 ]
+PRIVEES = ("cat_staff", "cat_modo")  # catégories visibles seulement par l'équipe
+EQUIPE = ("role_admin", "role_modo", "role_staff")
 
 # rôles à choisir soi-même : clé -> (titre, explication, choix max, [(clé, emoji, nom, couleur)])
 CHOIX = {
@@ -101,6 +109,10 @@ REGLES = [
 
 DISBOARD = 302050872383242240  # identifiant du bot Disboard
 ATTENTE_BUMP = 2 * 3600
+
+# avertissements en cours -> sourdine automatique, en minutes ; un avertissement compte pendant MEMOIRE jours
+PALIERS_AVERTISSEMENTS = {3: 60, 5: 1440}
+MEMOIRE_AVERTISSEMENTS = 30
 BUMP_REUSSI = ("bump done", "bump effectué", "image-bump")  # ce qui prouve qu'un bump a marché
 
 # message de 22 h selon le jour (0 = lundi) ; les autres jours utilisent SOIR
@@ -177,6 +189,7 @@ GRADES = [
     ("role_fondateur", "Premiers arrivés", 0, discord.Permissions.none(), False),
 ]
 VERSION_DESIGN = 5
+VERSION_MODO = 1  # à augmenter si les droits ou l'aide du staff changent
 NOM_SERVEUR = "Le Lounge"
 
 
@@ -192,6 +205,10 @@ class Base:
             " gagnants INT, fin INT, fini INT DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS participants(message INT, membre INT, PRIMARY KEY(message, membre));"
             "CREATE TABLE IF NOT EXISTS bumps(guild INT PRIMARY KEY, salon INT, membre INT, quand INT);"
+            "CREATE TABLE IF NOT EXISTS sanctions(id INTEGER PRIMARY KEY AUTOINCREMENT, guild INT, membre INT,"
+            " modo INT, genre TEXT, raison TEXT, quand INT, minutes INT, annulee INT DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS signalements(message INT PRIMARY KEY, guild INT, salon INT, cible INT,"
+            " auteur INT, signaleur INT, motif TEXT, extrait TEXT, traite INT DEFAULT 0);"
         )
 
     def id(self, guild, cle):
@@ -261,6 +278,50 @@ class Base:
 
     def retirer_bump(self, guild):
         self.c.execute("DELETE FROM bumps WHERE guild=?", (guild,))
+
+    # modération
+    def lignes(self, requete, valeurs):
+        curseur = self.c.execute(requete, valeurs)
+        noms = [c[0] for c in curseur.description]
+        return [dict(zip(noms, ligne)) for ligne in curseur]
+
+    def ajouter_sanction(self, guild, membre, modo, genre, raison, minutes=None):
+        return self.c.execute(
+            "INSERT INTO sanctions(guild, membre, modo, genre, raison, quand, minutes) VALUES(?,?,?,?,?,?,?)",
+            (guild, membre, modo, genre, raison, int(time.time()), minutes)).lastrowid
+
+    def sanctions(self, guild, membre, n=10):
+        return self.lignes("SELECT * FROM sanctions WHERE guild=? AND membre=? ORDER BY id DESC LIMIT ?",
+                           (guild, membre, n))
+
+    def avertissements(self, guild, membre):
+        """Nombre d'avertissements encore en cours."""
+        depuis = int(time.time()) - MEMOIRE_AVERTISSEMENTS * 86400
+        return self.c.execute("SELECT COUNT(*) FROM sanctions WHERE guild=? AND membre=? AND annulee=0 "
+                              "AND genre='avertissement' AND quand>?", (guild, membre, depuis)).fetchone()[0]
+
+    def annuler_avertissement(self, guild, numero):
+        trouve = self.lignes("SELECT * FROM sanctions WHERE id=? AND guild=? AND genre='avertissement' AND annulee=0",
+                             (numero, guild))
+        self.c.execute("UPDATE sanctions SET annulee=1 WHERE id=? AND guild=? AND genre='avertissement'",
+                       (numero, guild))
+        return trouve[0] if trouve else None
+
+    def ajouter_signalement(self, message, s):
+        self.c.execute("INSERT INTO signalements VALUES(?,?,?,?,?,?,?,?,0)", (
+            message, s["guild"], s["salon"], s["cible"], s["auteur"], s["signaleur"], s["motif"], s["extrait"]))
+
+    def deja_signale(self, cible):
+        return self.c.execute("SELECT 1 FROM signalements WHERE cible=? AND traite=0", (cible,)).fetchone() is not None
+
+    def prendre_signalement(self, message):
+        """Le signalement s'il n'était pas traité (il le devient), sinon None."""
+        if not self.c.execute("UPDATE signalements SET traite=1 WHERE message=? AND traite=0", (message,)).rowcount:
+            return None
+        return self.lignes("SELECT * FROM signalements WHERE message=?", (message,))[0]
+
+    def rendre_signalement(self, message):
+        self.c.execute("UPDATE signalements SET traite=0 WHERE message=?", (message,))
 
 
 def niveau_pour(minutes):
@@ -355,7 +416,8 @@ class MenuRoles(ui.Select):
 def boutons_permanents():
     """Tout ce qui doit encore répondre après un redémarrage du bot."""
     vue = ui.LayoutView(timeout=None)
-    for element in (*map(MenuRoles, CHOIX), OuvrirTicket(), FermerTicket(), Participer()):
+    for element in (*map(MenuRoles, CHOIX), OuvrirTicket(), FermerTicket(), Participer(),
+                    *map(BoutonSignalement, ACTIONS_SIGNALEMENT)):
         vue.add_item(ui.ActionRow(element))
     return vue
 
@@ -409,15 +471,340 @@ class Participer(ui.Button):
             ephemeral=True)
 
 
+# ---------------------------------------------------------------- modération
+class Refus(Exception):
+    """Action impossible ; le texte est montré au modérateur."""
+
+
+SANCTIONS = {  # clé -> (nom, message privé envoyé au membre, couleur)
+    "avertissement": ("Avertissement", "Tu as reçu un avertissement", 0xFFC04D),
+    "sourdine": ("Sourdine", "Tu es en sourdine", 0xFF9F5A),
+    "fin_sourdine": ("Fin de sourdine", "Ta sourdine est levée", 0x5FCB94),
+    "expulsion": ("Expulsion", "Tu as été expulsé", 0xFF8A5B),
+    "bannissement": ("Bannissement", "Tu as été banni", 0xFF6B6B),
+    "debannissement": ("Débannissement", None, 0x5FCB94),
+}
+
+
+def en_clair(minutes):
+    for taille, nom in ((10080, "semaine"), (1440, "jour"), (60, "heure")):
+        if minutes >= taille and minutes % taille == 0:
+            n = minutes // taille
+            return f"{n} {nom}{'s' if n > 1 else ''}"
+    return f"{minutes} min"
+
+
+def citation(texte, maxi=900):
+    texte = (texte or "").strip()
+    texte = texte[:maxi] + "…" if len(texte) > maxi else texte
+    return "\n".join(f"> {ligne}" for ligne in texte.split("\n")) if texte else "> *(sans texte)*"
+
+
+def resume_message(message):
+    """Texte cité, avec le nom des fichiers joints."""
+    fichiers = ", ".join(f.filename for f in message.attachments)
+    return citation(message.content) + (f"\n-# Fichiers : {fichiers[:300]}" if fichiers else "")
+
+
+def carte_signalement(s, issue=None):
+    texte = (f"### Message signalé\nDe <@{s['auteur']}> dans <#{s['salon']}>, signalé par <@{s['signaleur']}>\n"
+             f"[Voir le message](https://discord.com/channels/{s['guild']}/{s['salon']}/{s['cible']})")
+    motif = f"**Motif** : {s['motif']}"
+    fin = [f"-# {issue}"] if issue else [ui.ActionRow(*(BoutonSignalement(cle) for cle in ACTIONS_SIGNALEMENT))]
+    return [texte, s["extrait"], [motif, *fin]]
+
+
+ACTIONS_SIGNALEMENT = {  # clé -> (bouton, style, ce qui s'affiche une fois traité)
+    "supprimer": ("Supprimer", discord.ButtonStyle.secondary, "message supprimé"),
+    "avertir": ("Supprimer et avertir", discord.ButtonStyle.primary, "message supprimé, membre averti"),
+    "sourdine": ("Supprimer et sourdine 1 h", discord.ButtonStyle.danger, "message supprimé, sourdine d'une heure"),
+    "ignorer": ("Ignorer", discord.ButtonStyle.secondary, "classé sans suite"),
+}
+
+
+class BoutonSignalement(ui.Button):
+    def __init__(self, action):
+        self.action = action
+        nom, style, _ = ACTIONS_SIGNALEMENT[action]
+        super().__init__(label=nom, style=style, custom_id=f"nb:signal:{action}")
+
+    async def callback(self, inter: discord.Interaction):
+        bot = inter.client
+        if not inter.permissions.moderate_members:
+            await inter.response.send_message("Réservé aux modérateurs.", ephemeral=True)
+            return
+        await inter.response.defer()
+        s = bot.base.prendre_signalement(inter.message.id)  # un seul modérateur peut le traiter
+        if s is None:
+            await inter.followup.send("Ce signalement est déjà traité.", ephemeral=True)
+            return
+        try:
+            if self.action in ("avertir", "sourdine"):
+                cible = inter.guild.get_member(s["auteur"])
+                if cible is None:
+                    raise Refus("Ce membre a quitté le serveur : utilise « Supprimer » ou « Ignorer ».")
+                genre = "avertissement" if self.action == "avertir" else "sourdine"
+                await bot.sanctionner(inter.guild, inter.user, cible, genre, f"Message signalé : {s['motif']}",
+                                      60 if genre == "sourdine" else None)
+        except Refus as e:
+            bot.base.rendre_signalement(inter.message.id)
+            await inter.followup.send(str(e), ephemeral=True)
+            return
+        issue = ACTIONS_SIGNALEMENT[self.action][2]
+        if self.action != "ignorer" and not await bot.supprimer_message(s["salon"], s["cible"]):
+            issue += " (je n'ai pas pu supprimer le message)"
+        await inter.edit_original_response(**carte(
+            *carte_signalement(s, f"Traité par {inter.user.mention} : {issue}"), accent=0x9AA3B8))
+
+
+class FormulaireSignalement(ui.Modal, title="Signaler ce message"):
+    motif = ui.TextInput(label="Pourquoi ? Seul le staff le verra.", max_length=300,
+                         placeholder="Insultes, spam, contenu choquant…")
+
+    def __init__(self, message):
+        super().__init__()
+        self.message = message
+
+    async def on_submit(self, inter: discord.Interaction):
+        bot, m = inter.client, self.message
+        await inter.response.defer(ephemeral=True, thinking=True)
+        salon = bot.salon(inter.guild, "signalements")
+        if salon is None:
+            await inter.followup.send("Le salon des signalements n'existe pas encore, préviens le staff.",
+                                      ephemeral=True)
+            return
+        if not bot.base.deja_signale(m.id):
+            s = {"guild": inter.guild_id, "salon": m.channel.id, "cible": m.id, "auteur": m.author.id,
+                 "signaleur": inter.user.id, "motif": str(self.motif), "extrait": resume_message(m)}
+            envoye = await salon.send(**carte(*carte_signalement(s), ping=bot.role(inter.guild, "role_staff"),
+                                              accent=0xFF6B6B))
+            bot.base.ajouter_signalement(envoye.id, s)
+        await inter.followup.send("Merci, le staff est prévenu. Personne d'autre ne voit ton signalement.",
+                                  ephemeral=True)
+
+
+DUREES = [app_commands.Choice(name=en_clair(m), value=m) for m in (10, 60, 360, 1440, 4320, 10080, 20160)]
+LENTEURS = [app_commands.Choice(name=n, value=v) for n, v in (
+    ("désactivé", 0), ("5 secondes", 5), ("15 secondes", 15), ("30 secondes", 30),
+    ("1 minute", 60), ("5 minutes", 300), ("1 heure", 3600))]
+EFFACEMENTS = [app_commands.Choice(name=n, value=v) for n, v in (
+    ("aucun", 0), ("la dernière heure", 3600), ("les dernières 24 h", 86400), ("les 7 derniers jours", 604800))]
+Raison = app_commands.Range[str, 1, 400]
+SalonEcrit = discord.TextChannel | discord.VoiceChannel
+
+AIDE_MODO = [
+    "## Commandes de modération\nElles ne marchent que dans ce salon. Rien ne s'affiche dans les discussions.",
+    ("### Membres\n"
+     "`/modo avertir` : avertissement, avec un message privé\n"
+     "`/modo sourdine` et `/modo fin-sourdine` : empêche d'écrire et de parler\n"
+     "`/modo expulser` : la personne peut revenir avec une invitation\n"
+     "`/modo bannir` et `/modo debannir` : réservé aux admins\n"
+     "`/modo dossier` : tout l'historique d'un membre\n"
+     "`/modo retirer` : annule un avertissement"),
+    ("### Salons\n"
+     "`/modo effacer` : supprime les derniers messages d'un salon\n"
+     "`/modo verrouiller` et `/modo deverrouiller` : seul le staff peut écrire\n"
+     "`/modo mode-lent` : impose une attente entre deux messages"),
+    "### Sanctions automatiques\n" + "\n".join(
+        f"{n} avertissements en {MEMOIRE_AVERTISSEMENTS} jours : sourdine de {en_clair(m)}"
+        for n, m in PALIERS_AVERTISSEMENTS.items()),
+]
+
+
+class Modo(app_commands.Group):
+    """Toutes les commandes de modération ; elles ne répondent que dans le salon commandes-modo."""
+
+    def __init__(self):
+        super().__init__(name="modo", description="Modération, réservée au staff", guild_only=True,
+                         default_permissions=discord.Permissions(moderate_members=True))
+
+    async def interaction_check(self, inter: discord.Interaction):
+        salon = inter.client.salon(inter.guild, "modo_commandes")
+        if salon is not None and inter.channel_id == salon.id:
+            return True
+        raise Refus(f"Les commandes de modération se tapent dans {salon.mention}." if salon else
+                    "Le salon de modération n'existe pas encore : un admin doit taper /installer.")
+
+    async def punir(self, inter, membre, genre, raison, minutes=None, effacer=0):
+        await inter.response.defer(thinking=True)
+        texte = await inter.client.sanctionner(inter.guild, inter.user, membre, genre, raison, minutes, effacer)
+        await inter.followup.send(texte, allowed_mentions=discord.AllowedMentions.none())
+
+    @app_commands.command(description="Avertit un membre en message privé")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def avertir(self, inter: discord.Interaction, membre: discord.Member, raison: Raison):
+        await self.punir(inter, membre, "avertissement", raison)
+
+    @app_commands.command(description="Empêche un membre d'écrire et de parler pendant un moment")
+    @app_commands.choices(duree=DUREES)
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def sourdine(self, inter: discord.Interaction, membre: discord.Member,
+                       duree: app_commands.Choice[int], raison: Raison):
+        await self.punir(inter, membre, "sourdine", raison, duree.value)
+
+    @app_commands.command(name="fin-sourdine", description="Lève la sourdine d'un membre")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def fin_sourdine(self, inter: discord.Interaction, membre: discord.Member, raison: Raison):
+        if not membre.is_timed_out():
+            raise Refus(f"{membre.mention} n'est pas en sourdine.")
+        await self.punir(inter, membre, "fin_sourdine", raison)
+
+    @app_commands.command(description="Expulse un membre, qui peut revenir avec une invitation")
+    @app_commands.checks.has_permissions(kick_members=True)
+    async def expulser(self, inter: discord.Interaction, membre: discord.Member, raison: Raison):
+        await self.punir(inter, membre, "expulsion", raison)
+
+    @app_commands.command(description="Bannit une personne, même déjà partie (colle son identifiant)")
+    @app_commands.describe(messages="ses messages à supprimer")
+    @app_commands.choices(messages=EFFACEMENTS)
+    @app_commands.checks.has_permissions(ban_members=True)
+    async def bannir(self, inter: discord.Interaction, membre: discord.User, raison: Raison,
+                     messages: app_commands.Choice[int] | None = None):
+        await self.punir(inter, membre, "bannissement", raison, effacer=messages.value if messages else 0)
+
+    @app_commands.command(description="Annule un bannissement")
+    @app_commands.describe(membre="colle l'identifiant de la personne, affiché dans le salon sanctions")
+    @app_commands.checks.has_permissions(ban_members=True)
+    async def debannir(self, inter: discord.Interaction, membre: discord.User, raison: Raison):
+        await self.punir(inter, membre, "debannissement", raison)
+
+    @app_commands.command(description="Historique des sanctions d'une personne")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def dossier(self, inter: discord.Interaction, membre: discord.User):
+        base, lignes = inter.client.base, []
+        for s in base.sanctions(inter.guild_id, membre.id):
+            suite = f", {en_clair(s['minutes'])}" if s["minutes"] else ""
+            nom = f"{SANCTIONS[s['genre']][0]}{suite}"
+            lignes.append(f"**n° {s['id']}**  {f'~~{nom}~~ (retiré)' if s['annulee'] else nom}  <t:{s['quand']}:d>\n"
+                          f"-# {s['raison'][:120]} (par <@{s['modo']}>)")
+        actifs = base.avertissements(inter.guild_id, membre.id)
+        dates = f"Compte créé <t:{int(membre.created_at.timestamp())}:R>"
+        if isinstance(membre, discord.Member) and membre.joined_at:
+            dates += f", arrivé <t:{int(membre.joined_at.timestamp())}:R>"
+        await inter.response.send_message(**carte(
+            ui.Section(f"## {discord.utils.escape_markdown(membre.display_name)}\n{membre.mention}\n{dates}\n"
+                       f"Avertissements en cours : **{actifs}**",
+                       accessory=ui.Thumbnail(membre.display_avatar.url)),
+            "\n".join(lignes) or "Aucune sanction."))
+
+    @app_commands.command(description="Annule un avertissement")
+    @app_commands.describe(numero="le numéro affiché dans le dossier du membre")
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def retirer(self, inter: discord.Interaction, numero: app_commands.Range[int, 1], raison: Raison):
+        bot = inter.client
+        s = bot.base.annuler_avertissement(inter.guild_id, numero)
+        if s is None:
+            raise Refus(f"Je ne trouve pas d'avertissement en cours avec le n° {numero}.")
+        await inter.response.send_message(f"✅ Avertissement n° {numero} retiré à <@{s['membre']}>.",
+                                          allowed_mentions=discord.AllowedMentions.none())
+        await bot.noter_salon(inter.guild, "sanctions", f"### Avertissement n° {numero} retiré\n<@{s['membre']}>",
+                              f"**Raison** : {raison}\n-# Par {inter.user.mention}", accent=0x5FCB94)
+
+    # --- salons
+    def verifier_salon(self, inter, salon, panneaux=False):
+        """Protège les salons du staff et, sauf panneaux=True, ceux où seul le bot écrit."""
+        genres = {inter.client.base.id(inter.guild_id, cle): (cat, genre)
+                  for cat, _, contenu in PLAN for cle, _, genre in contenu}
+        cat, genre = genres.get(salon.id, (None, None))
+        if cat in PRIVEES or (genre == "lecture" and not panneaux):
+            raise Refus(f"{salon.mention} est protégé, je n'y touche pas.")
+
+    async def noter_action(self, inter, texte, raison=None):
+        await inter.followup.send(f"✅ {texte}", allowed_mentions=discord.AllowedMentions.none())
+        await inter.client.noter_salon(inter.guild, "sanctions", f"### {texte}", "\n".join(
+            [*([f"**Raison** : {raison}"] if raison else []), f"-# Par {inter.user.mention}"]), accent=0x9AA3B8)
+
+    @app_commands.command(description="Supprime les derniers messages d'un salon (14 jours maximum)")
+    @app_commands.describe(nombre="combien de messages", membre="seulement ceux de cette personne")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def effacer(self, inter: discord.Interaction, salon: SalonEcrit, nombre: app_commands.Range[int, 1, 100],
+                      membre: discord.User | None = None):
+        self.verifier_salon(inter, salon)
+        await inter.response.defer(thinking=True)
+        limite, choisis = discord.utils.utcnow() - dt.timedelta(days=13, hours=23), []
+        async for m in salon.history(limit=1000 if membre else nombre):
+            if m.created_at < limite or len(choisis) == nombre:
+                break
+            if membre is None or m.author.id == membre.id:
+                choisis.append(m)
+        if not choisis:
+            raise Refus("Aucun message récent à supprimer.")
+        await salon.delete_messages(choisis, reason=f"par {inter.user}")
+        qui = f" de {membre.mention}" if membre else ""
+        await self.noter_action(inter, f"{len(choisis)} message{'s' if len(choisis) > 1 else ''}{qui} "
+                                       f"supprimé{'s' if len(choisis) > 1 else ''} dans {salon.mention}")
+
+    async def regler_verrou(self, inter, salon, ferme, raison):
+        self.verifier_salon(inter, salon)
+        tous = inter.guild.default_role
+        if (salon.overwrites_for(tous).send_messages is False) == ferme:
+            raise Refus(f"{salon.mention} est déjà {'verrouillé' if ferme else 'ouvert'}.")
+        await inter.response.defer(thinking=True)
+        equipe = [r for r in (inter.client.role(inter.guild, c) for c in EQUIPE) if r]
+        # l'équipe d'abord en fermant, pour qu'elle garde toujours la parole
+        for cible in [*equipe, inter.guild.me, tous] if ferme else [tous, inter.guild.me, *equipe]:
+            droits = salon.overwrites_for(cible)
+            droits.send_messages = (cible != tous) if ferme else None
+            droits.send_messages_in_threads = droits.send_messages
+            await salon.set_permissions(cible, overwrite=None if droits.is_empty() else droits,
+                                        reason=f"par {inter.user} : {raison}"[:500])
+        await self.noter_action(inter, f"{salon.mention} {'verrouillé' if ferme else 'déverrouillé'}", raison)
+
+    @app_commands.command(description="Seul le staff peut encore écrire dans le salon")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def verrouiller(self, inter: discord.Interaction, salon: SalonEcrit, raison: Raison):
+        await self.regler_verrou(inter, salon, True, raison)
+
+    @app_commands.command(description="Rouvre un salon verrouillé")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def deverrouiller(self, inter: discord.Interaction, salon: SalonEcrit, raison: Raison):
+        await self.regler_verrou(inter, salon, False, raison)
+
+    @app_commands.command(name="mode-lent", description="Impose une attente entre deux messages")
+    @app_commands.choices(attente=LENTEURS)
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def mode_lent(self, inter: discord.Interaction, salon: SalonEcrit, attente: app_commands.Choice[int]):
+        self.verifier_salon(inter, salon)
+        await inter.response.defer(thinking=True)
+        await salon.edit(slowmode_delay=attente.value, reason=f"par {inter.user}")
+        await self.noter_action(inter, f"Mode lent dans {salon.mention} : {attente.name}")
+
+
+async def erreur_commande(inter: discord.Interaction, erreur):
+    """Toute erreur de commande : une phrase claire, visible seulement par la personne."""
+    cause = erreur.original if isinstance(erreur, app_commands.CommandInvokeError) else erreur
+    if isinstance(cause, Refus):
+        texte = str(cause)
+    elif isinstance(cause, app_commands.CheckFailure):
+        texte = "Tu n'as pas la permission d'utiliser cette commande."
+    elif isinstance(cause, app_commands.TransformerError):
+        texte = "Je ne trouve pas cette personne sur le serveur."
+    elif isinstance(cause, discord.Forbidden):
+        texte = "Discord me refuse cette action : vérifie que mon rôle est tout en haut de la liste."
+    else:
+        texte = "Une erreur est survenue, rien n'est garanti. Elle est notée dans le journal du bot."
+        log.error("commande %s", inter.command.qualified_name if inter.command else "?", exc_info=cause)
+    try:
+        if inter.response.is_done():
+            await inter.delete_original_response()  # retire le « réfléchit… », puis répond en privé
+            await inter.followup.send(texte, ephemeral=True)
+        else:
+            await inter.response.send_message(texte, ephemeral=True)
+    except discord.HTTPException as e:
+        log.warning("réponse d'erreur : %s", e)
+
+
 # ---------------------------------------------------------------- bot
 class NuitBlanche(discord.Client):
-    def __init__(self, chemin_base=DOSSIER / "nuitblanche.db"):
+    def __init__(self, chemin_base=DOSSIER / "nuitblanche.db", lire_messages=False):
         intents = discord.Intents.default()
         intents.members = True
+        intents.message_content = lire_messages  # pour le suivi des messages supprimés ou modifiés
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(
             everyone=False, roles=False, users=True))
         self.base = Base(chemin_base)
         self.tree = app_commands.CommandTree(self)
+        self.tree.error(erreur_commande)
         self.pret = False
 
     # --- raccourcis
@@ -567,7 +954,12 @@ class NuitBlanche(discord.Client):
 
         tous, moi = guild.default_role, guild.me
         ecrire = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
-        prive = {tous: discord.PermissionOverwrite(view_channel=False), staff: ecrire, moi: ecrire}
+        equipe = [grades[cle] for cle in EQUIPE]
+        prive = {tous: discord.PermissionOverwrite(view_channel=False), moi: ecrire, **dict.fromkeys(equipe, ecrire)}
+        # les suivis : l'équipe lit, mais ne peut ni écrire ni effacer de traces
+        lire = discord.PermissionOverwrite(view_channel=True, send_messages=False, manage_messages=False)
+        suivi = {**prive, **dict.fromkeys(equipe, lire)}
+        maj_modo = self.base.id(guild.id, "modo") != VERSION_MODO
         lecture = {tous: discord.PermissionOverwrite(send_messages=False, create_public_threads=False,
                                                      create_private_threads=False,
                                                      send_messages_in_threads=True),
@@ -577,18 +969,23 @@ class NuitBlanche(discord.Client):
         for rang_cat, (cle_cat, nom_cat, contenu) in enumerate(PLAN):
             cat = self.salon(guild, cle_cat)
             if cat is None:
-                cat = await guild.create_category(nom_cat, overwrites=prive if cle_cat == "cat_staff" else {})
+                cat = await guild.create_category(nom_cat, overwrites=prive if cle_cat in PRIVEES else {})
                 self.base.noter(guild.id, cle_cat, cat.id)
-            elif cat.name != nom_cat:
-                await cat.edit(name=nom_cat)
+            else:
+                modifs = {"name": nom_cat} if cat.name != nom_cat else {}
+                if cle_cat in PRIVEES and maj_modo:
+                    modifs["overwrites"] = {**cat.overwrites, **prive}
+                if modifs:
+                    await cat.edit(**modifs)
             places.append({"id": cat.id, "position": rang_cat})
             for rang, (cle, nom, genre) in enumerate(contenu):
                 s = self.salon(guild, cle)
+                droits = {"suivi": suivi, "lecture": lecture}.get(genre, prive if cle_cat in PRIVEES else None)
                 if s is None:
                     if genre == "vocal":
                         s = await cat.create_voice_channel(nom)
-                    elif genre == "lecture":
-                        s = await cat.create_text_channel(nom, overwrites=lecture)
+                    elif droits:
+                        s = await cat.create_text_channel(nom, overwrites=droits)
                     else:
                         s = await cat.create_text_channel(nom)
                     self.base.noter(guild.id, cle, s.id)
@@ -598,6 +995,8 @@ class NuitBlanche(discord.Client):
                         modifs["name"] = nom
                     if s.category_id != cat.id:
                         modifs["category"] = cat
+                    if cle_cat in PRIVEES and maj_modo:
+                        modifs["overwrites"] = {**s.overwrites, **droits}
                     if modifs:
                         await s.edit(**modifs)
                 salons[cle] = s
@@ -619,6 +1018,13 @@ class NuitBlanche(discord.Client):
         if self.base.id(guild.id, "design") != VERSION_DESIGN:
             await self.poser_panneaux(guild, salons)
             self.base.noter(guild.id, "design", VERSION_DESIGN)
+        if maj_modo:
+            ancien = self.base.id(guild.id, "aide_modo")
+            if ancien:
+                await self.supprimer_message(salons["modo_commandes"].id, ancien)
+            aide = await salons["modo_commandes"].send(**carte(*AIDE_MODO))
+            self.base.noter(guild.id, "aide_modo", aide.id)
+            self.base.noter(guild.id, "modo", VERSION_MODO)
         try:
             await self.installer_automod(guild)
         except discord.HTTPException as e:
@@ -713,6 +1119,125 @@ class NuitBlanche(discord.Client):
         salon = self.salon(guild, "journal")
         if salon:
             await salon.send(texte)
+
+    # --- modération
+    async def noter_salon(self, guild, cle, *blocs, accent=AMBRE):
+        salon = self.salon(guild, cle)
+        if salon:
+            try:
+                await salon.send(**carte(*blocs, accent=accent))
+            except discord.HTTPException as e:
+                log.warning("salon %s : %s", cle, e)
+
+    async def supprimer_message(self, salon_id, message_id):
+        """Vrai si le message n'existe plus."""
+        salon = self.get_channel(salon_id)
+        try:
+            if salon is None:
+                salon = await self.fetch_channel(salon_id)
+            await salon.get_partial_message(message_id).delete()
+        except discord.NotFound:
+            return True
+        except discord.HTTPException as e:
+            log.warning("suppression : %s", e)
+            return False
+        return True
+
+    def verifier_cible(self, guild, modo, cible):
+        if cible.id in (modo.id, guild.me.id):
+            raise Refus("Choisis quelqu'un d'autre que toi ou moi.")
+        if cible.id == guild.owner_id:
+            raise Refus("Le propriétaire du serveur ne peut pas être sanctionné.")
+        if not isinstance(cible, discord.Member):
+            return  # déjà parti : aucun rôle à comparer
+        if modo.id != guild.owner_id and cible.top_role >= modo.top_role:
+            raise Refus(f"{cible.mention} a un rôle égal ou supérieur au tien.")
+        if cible.top_role >= guild.me.top_role:
+            raise Refus(f"Le rôle de {cible.mention} est au-dessus du mien : monte mon rôle tout en haut.")
+
+    async def prevenir(self, guild, cible, genre, raison, minutes):
+        """Message privé au membre ; renvoie le message, ou None s'il ne peut pas le recevoir."""
+        titre = SANCTIONS[genre][1]
+        if titre is None or cible.bot or not isinstance(cible, discord.Member):
+            return None
+        pendant = f" pendant {en_clair(minutes)}" if minutes else ""
+        try:
+            return await cible.send(**carte(f"## {titre}{pendant}\nServeur : **{guild.name}**",
+                                            f"**Raison** : {raison}", accent=SANCTIONS[genre][2]))
+        except discord.HTTPException:
+            return None
+
+    async def sanctionner(self, guild, modo, cible, genre, raison, minutes=None, effacer=0):
+        """Applique une sanction, prévient le membre et note tout ; renvoie le résumé pour le modérateur."""
+        self.verifier_cible(guild, modo, cible)
+        motif = f"par {modo} : {raison}"[:500]
+        avant = genre in ("expulsion", "bannissement")  # après, le membre n'est plus joignable
+        mp = await self.prevenir(guild, cible, genre, raison, minutes) if avant else None
+        try:
+            if genre == "sourdine":
+                await cible.timeout(dt.timedelta(minutes=minutes), reason=motif)
+            elif genre == "fin_sourdine":
+                await cible.timeout(None, reason=motif)
+            elif genre == "expulsion":
+                await guild.kick(cible, reason=motif)
+            elif genre == "bannissement":
+                await guild.ban(cible, reason=motif, delete_message_seconds=effacer)
+            elif genre == "debannissement":
+                await guild.unban(cible, reason=motif)
+        except discord.HTTPException as e:
+            if mp:  # la sanction n'a pas eu lieu : on retire l'annonce
+                try:
+                    await mp.delete()
+                except discord.HTTPException:
+                    pass
+            if genre == "debannissement" and isinstance(e, discord.NotFound):
+                raise Refus(f"{cible.mention} n'est pas banni.") from e
+            log.warning("sanction %s : %s", genre, e)
+            raise Refus(f"Discord a refusé la sanction : {e.text or e}") from e
+        numero = self.base.ajouter_sanction(guild.id, cible.id, modo.id, genre, raison, minutes)
+        if not avant:
+            mp = await self.prevenir(guild, cible, genre, raison, minutes)
+
+        nom, titre, couleur = SANCTIONS[genre]
+        details = f" ({en_clair(minutes)})" if minutes else ""
+        actifs = self.base.avertissements(guild.id, cible.id) if genre == "avertissement" else 0
+        if actifs:
+            details = f" ({actifs} en cours)"
+        prevenu = "" if titre is None or mp else "\n-# Le membre n'a pas pu être prévenu en message privé."
+        await self.noter_salon(
+            guild, "sanctions", f"### {nom} n° {numero}{details}\n{cible.mention}  `{cible.id}`",
+            f"**Raison** : {raison}\n-# Par {modo.mention}{prevenu}", accent=couleur)
+        resume = f"✅ {nom} n° {numero}{details} : {cible.mention}{prevenu}"
+
+        palier = PALIERS_AVERTISSEMENTS.get(actifs)
+        fin = cible.timed_out_until if palier else None
+        if palier and not (fin and fin > discord.utils.utcnow() + dt.timedelta(minutes=palier)):  # jamais raccourcir
+            try:
+                resume += "\n" + await self.sanctionner(
+                    guild, guild.me, cible, "sourdine", f"{actifs} avertissements en cours", palier)
+            except Refus as e:
+                resume += f"\nSourdine automatique impossible : {e}"
+        return resume
+
+    def a_suivre(self, message):
+        """Messages des membres, hors salons du staff."""
+        if message.guild is None or message.author.bot or not self.intents.message_content:
+            return False
+        categorie = getattr(message.channel, "category_id", None)
+        return categorie is None or categorie not in [self.base.id(message.guild.id, c) for c in PRIVEES]
+
+    async def on_message_delete(self, message):
+        if self.a_suivre(message) and (message.content or message.attachments):
+            await self.noter_salon(
+                message.guild, "messages", f"### Message supprimé\n{message.author.mention} dans "
+                f"{message.channel.mention}", resume_message(message), accent=0xFF6B6B)
+
+    async def on_message_edit(self, avant, apres):
+        if self.a_suivre(apres) and avant.content and avant.content != apres.content:
+            await self.noter_salon(
+                apres.guild, "messages", f"### Message modifié\n{apres.author.mention} dans "
+                f"{apres.channel.mention}, [voir]({apres.jump_url})",
+                f"**Avant**\n{citation(avant.content)}\n**Après**\n{citation(apres.content)}", accent=0x9AA3B8)
 
     # --- vocaux à la demande
     async def on_voice_state_update(self, membre, avant, apres):
@@ -874,6 +1399,16 @@ class NuitBlanche(discord.Client):
 
 
 def ajouter_commandes(bot):
+    bot.tree.add_command(Modo())
+
+    @bot.tree.context_menu(name="Signaler au staff")
+    @app_commands.guild_only()
+    async def signaler(inter: discord.Interaction, message: discord.Message):
+        if message.author.bot or message.author.id == inter.user.id:
+            await inter.response.send_message("Tu ne peux pas signaler ce message.", ephemeral=True)
+            return
+        await inter.response.send_modal(FormulaireSignalement(message))
+
     @bot.tree.command(name="installer", description="Crée les salons, les rôles et les filtres du serveur")
     @app_commands.default_permissions(administrator=True)
     @app_commands.checks.has_permissions(administrator=True)
@@ -953,14 +1488,20 @@ def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:
         raise SystemExit("Colle le token de ton bot dans le fichier .env, après DISCORD_TOKEN=")
-    bot = NuitBlanche()
-    ajouter_commandes(bot)
-    try:
-        bot.run(token, root_logger=True)
-    except discord.LoginFailure:
-        raise SystemExit("Token refusé : vérifie le fichier .env.")
-    except discord.PrivilegedIntentsRequired:
-        raise SystemExit("Active « Server Members Intent » dans l'onglet Bot du portail Discord.")
+    # d'abord avec la lecture des messages ; si l'option n'est pas activée dans le portail, on fait sans
+    for lire_messages in (True, False):
+        bot = NuitBlanche(lire_messages=lire_messages)
+        ajouter_commandes(bot)
+        try:
+            bot.run(token, root_logger=True, **({} if lire_messages else {"log_handler": None}))
+            return
+        except discord.LoginFailure:
+            raise SystemExit("Token refusé : vérifie le fichier .env.")
+        except discord.PrivilegedIntentsRequired:
+            if lire_messages:
+                log.warning("suivi des messages désactivé : active « Message Content Intent » dans l'onglet Bot du "
+                            "portail Discord, puis redémarre le bot.")
+    raise SystemExit("Active « Server Members Intent » dans l'onglet Bot du portail Discord.")
 
 
 if __name__ == "__main__":

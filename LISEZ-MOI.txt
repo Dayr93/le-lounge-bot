@@ -29,3 +29,8 @@ BON À SAVOIR
    - Le temps de vocal est dans nuitblanche.db : garde ce fichier.
    - /installer peut être relancé : il recrée ce qui manque et remet les noms prévus.
    - Les heures des rôles, les salons et les règles se changent en haut de bot.py.
+
+MODÉRATION
+   - Les commandes /modo ne marchent que dans le salon commandes-modo.
+   - Un membre signale un message : clic droit (ou appui long) > Applications > Signaler au staff.
+   - « Message Content Intent » sert aussi au suivi des messages supprimés et modifiés.
