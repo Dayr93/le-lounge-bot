@@ -1,0 +1,7 @@
+# jamais en ligne : le token et les données du serveur
+.env
+*.db
+*.db-*
+env/
+venv/
+__pycache__/
